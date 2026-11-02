@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime
@@ -165,6 +166,18 @@ def load_holdings_full() -> List[dict]:
     with open(PORTFOLIO_PATH) as f:
         cfg = yaml.safe_load(f)
     return [h for h in cfg.get("holdings", []) if h.get("type") == "stock" and h.get("code")]
+
+
+_ST_NAME_RE = re.compile(r"ST|退")
+
+
+def _is_st_name(name) -> bool:
+    """True for ST / *ST / S*ST and 退市整理 names (Sina / QMT short names).
+
+    2026-11-02: 联创光电 (600363) became ST联光 on 9/30 with no filter anywhere;
+    from 10/8 the model ranked it #1/800 and kept emitting 加仓.
+    """
+    return bool(name) and bool(_ST_NAME_RE.search(str(name).upper()))
 
 
 def get_stock_names(codes: List[str]) -> Dict[str, str]:
@@ -1064,8 +1077,18 @@ def recommend_stocks(ranker, n_recommend: int = 5, intraday_bars: dict | None = 
     candidates = candidates[~is_too_illiquid].reset_index(drop=True)
     candidates["_low_liquidity"] = candidates["_avg_amount_20d"] < LOW_LIQUIDITY_WARN_AMOUNT
 
+    # ST / 退市整理 filter on live Sina names. Fails open (names fall back to
+    # codes) so a quote outage cannot block every buy; generate_order_list
+    # re-checks held names from QMT.
+    rec_name_map = get_stock_names(candidates["code"].tolist())
+    is_st = candidates["code"].map(lambda c: _is_st_name(rec_name_map.get(c)))
+    if is_st.any():
+        logger.info("Filtered {} ST names from top-N: {}",
+                    int(is_st.sum()),
+                    [f"{c} {rec_name_map.get(c)}" for c in candidates.loc[is_st, "code"]])
+    candidates = candidates[~is_st].reset_index(drop=True)
+
     result = candidates.head(n_recommend).reset_index(drop=True)
-    rec_name_map = get_stock_names(result["code"].tolist())
     result["name"] = result["code"].map(rec_name_map)
 
     # Top factors for each recommended stock
@@ -1222,6 +1245,14 @@ def generate_order_list(
     held_shares = {str(h["code"]).zfill(6): int(h.get("shares", 0) or 0) for h in holdings_full}
     held_names = {str(h["code"]).zfill(6): h.get("name", h["code"]) for h in holdings_full}
 
+    # ST names are never bought and held ones are cleared regardless of rank.
+    # Held names come from the QMT sync, so this still works if the Sina name
+    # fetch in recommend_stocks failed open.
+    rec_names_in = dict(zip(all_rec_codes, recommendations.get("name", pd.Series(dtype=str))))
+    st_codes = ({c for c, n in held_names.items() if _is_st_name(n)}
+                | {c for c, n in rec_names_in.items() if _is_st_name(n)})
+    rec_codes = [c for c in rec_codes if c not in st_codes]
+
     closes = _latest_closes(list(set(rec_codes) | set(held_shares.keys())))
 
     # round 204 (advisor 203 spec): closes_override lets the 14:30 intraday_plan
@@ -1373,9 +1404,15 @@ def generate_order_list(
         if not close or close <= 0:
             continue
         rank = rank_map.get(code)
-        if rank is None:
+        if code in st_codes:
+            # Checked before the rank lookup: an ST name dropped from the
+            # index would otherwise have rank None and be held silently.
+            shares = current
+            action = "清仓"
+            reason = f"已被 ST（{held_names.get(code, code)}），风控清仓"
+        elif rank is None:
             continue  # not in ZZ500 — silent
-        if rank > 100:
+        elif rank > 100:
             shares = current
             action = "清仓"
             reason = f"模型排名 #{rank}/{universe_size}（已不在 Top 100）"
