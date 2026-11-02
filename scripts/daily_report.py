@@ -1194,6 +1194,14 @@ def generate_order_list(
     # order — avoid micro-rebalances on noise.
     rebalance_tolerance = float(account.get("rebalance_tolerance", 0.02))
     min_delta_value = total_assets * rebalance_tolerance
+    # 2026-11-02: partial sells (减仓) worth less than this are skipped. The
+    # account pays 万1 with a ¥5 minimum per fill; 6/1-10/30 averaged ¥3.8k per
+    # fill, so ¥5 was ~13bp per side and the single largest trading cost. The
+    # "跌出 Top 30，减半仓" rule alone emitted 445 orders at a ¥1.85k median.
+    # Full exits (清仓) and all buys are NOT gated — skipping small buys would
+    # leave the book under-invested (see the 2026-10-16 position-bleed fix).
+    min_trim_value = float(account.get("min_trim_value", 5000.0))
+    n_small_trims_skipped = 0
 
     # HS300 recs are now INCLUDED in orders (2026-07-17 fix). The old exclusion
     # ("model trained on ZZ500 only → HS300 is OOD extrapolation") was FALSE:
@@ -1338,6 +1346,9 @@ def generate_order_list(
             if shares < 100:
                 continue
             proceeds = shares * limit
+            if shares < cur_held and proceeds < min_trim_value:
+                n_small_trims_skipped += 1
+                continue
             reason_suffix = (
                 f"目标仓位 {target_w_pct:.1f}% (现 {current_w_pct:.1f}%, 过重)"
                 if current_w_pct > target_w_pct * 1.3
@@ -1379,6 +1390,10 @@ def generate_order_list(
 
         limit = round(close * 0.99, 2)
         proceeds = shares * limit
+        if action == "减仓" and proceeds < min_trim_value:
+            # Hold the full position; it is cleared once rank > 100.
+            n_small_trims_skipped += 1
+            continue
         rebalance_orders.append({
             "code": code,
             "name": held_names.get(code, code),
@@ -1389,6 +1404,10 @@ def generate_order_list(
             "reason": reason,
             "_priority": 0,   # sells first
         })
+
+    if n_small_trims_skipped:
+        logger.info("Order list: skipped {} partial sells below ¥{:,.0f} (min_trim_value)",
+                    n_small_trims_skipped, min_trim_value)
 
     # ──────────────────────────────────────────────────────────────
     # Budget reconciliation: ensure buys ≤ cash_after_sells.
