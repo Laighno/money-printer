@@ -57,6 +57,12 @@ from mp.execution.qmt_broker import (
     AccountInfo, Position,
 )
 
+# The cage re-price below anchors on sina's 9:25 auction price, but the
+# exchange checks against the best bid/ask when the order enters matching at
+# 9:30. Price the cage as if that reference had already moved this much
+# against us, so a one-tick move does not turn the order into a 废单.
+CAGE_SAFETY_MARGIN = 0.005
+
 
 # ──────────────────────────────────────────────────────────────────
 # Helpers
@@ -455,9 +461,16 @@ def run(
         # Both clip TOWARDS the cage (only narrow the spread plan→live), never
         # widen it — preserves plan's "conservative limit" intent when live
         # price is already friendly.
+        #
+        # 2026-11-26: the clip used to land exactly on the cage edge
+        # (live * 0.98, ceiled), and 000032 / 000988 sells (and 600601 on
+        # 11/24) came back 废单 "价格错误" at 9:30:01 because the 9:30 best bid
+        # was a tick above the 9:25 auction price. The cage is now computed
+        # from a reference shifted by CAGE_SAFETY_MARGIN against us.
         if cur_price is not None:
             if action == "buy":
-                cage_max = max(cur_price * 1.02, cur_price + 0.10)
+                ref = cur_price * (1 - CAGE_SAFETY_MARGIN)
+                cage_max = max(ref * 1.02, ref + 0.10)
                 if limit > cage_max:
                     logger.info(
                         "  re-price buy {}: plan ¥{:.2f} > cage ¥{:.2f} "
@@ -466,7 +479,8 @@ def run(
                     )
                     limit = cage_max
             else:   # sell
-                cage_min = min(cur_price * 0.98, cur_price - 0.10)
+                ref = cur_price * (1 + CAGE_SAFETY_MARGIN)
+                cage_min = min(ref * 0.98, ref - 0.10)
                 if limit < cage_min:
                     logger.info(
                         "  re-price sell {}: plan ¥{:.2f} < cage ¥{:.2f} "

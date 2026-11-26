@@ -202,8 +202,8 @@ class TestIdempotency:
         """Previous run re-priced buy to the cage; this run sees the same
         live price -> final limit equals the existing order -> duplicate."""
         monkeypatch.setattr(eo, "_fetch_current_price", lambda c: 10.00)
-        # plan 10.30 > cage max(10.2, 10.1)=10.20 -> final 10.20
-        b = FakeBroker(orders=[_existing("000001", "buy", 100, 10.20)])
+        # ref 9.95: plan 10.30 > cage max(10.149, 10.05) -> final 10.14
+        b = FakeBroker(orders=[_existing("000001", "buy", 100, 10.14)])
         res = _run(b, _plan([_order("000001", "buy", 100, 10.30)]))
         assert res[0]["status"] == "skipped_duplicate"
 

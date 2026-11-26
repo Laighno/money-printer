@@ -388,12 +388,13 @@ class TestRunOrchestration:
 
     def test_buy_limit_capped_at_price_cage_when_stock_opens_low(self, monkeypatch):
         """Round 260 Bug 1: plan limit prev_close*1.01 > cage when stock opens
-        low → re-price down to cage. cage_max = max(live*1.02, live+0.10).
+        low → re-price down to cage. cage_max = max(ref*1.02, ref+0.10) with
+        ref = live * (1 - CAGE_SAFETY_MARGIN).
         """
         from scripts import execute_orders
 
-        # Plan limit ¥42.86, live ¥40.00 → cage = max(40.80, 40.10) = 40.80
-        # 42.86 > 40.80 → cap to 40.80
+        # Plan limit ¥42.86, live ¥40.00 → ref 39.80 → cage = max(40.596, 39.90)
+        # 42.86 > 40.596 → cap, floored to 40.59
         monkeypatch.setattr(execute_orders, "_fetch_current_price",
                             lambda c: {"600363": 40.00}.get(c))
         monkeypatch.setattr(execute_orders, "preflight_account_reconcile",
@@ -418,16 +419,16 @@ class TestRunOrchestration:
                                        fill_wait_seconds=0,
                                        cash_settle_wait_seconds=0)
         assert results[0]["status"] == "sent"
-        assert abs(results[0]["limit_price"] - 40.80) < 0.01, \
-            f"expected cage ¥40.80, got ¥{results[0]['limit_price']}"
+        assert results[0]["limit_price"] == 40.59, \
+            f"expected cage ¥40.59, got ¥{results[0]['limit_price']}"
 
     def test_buy_limit_preserved_when_within_cage(self, monkeypatch):
         """Round 260 Bug 1: plan limit BELOW cage_max → preserved (no upward repricing).
         """
         from scripts import execute_orders
 
-        # Plan ¥42.86, live ¥42.50 → cage = max(43.35, 42.60) = 43.35
-        # Plan 42.86 < cage 43.35 → no reprice
+        # Plan ¥42.86, live ¥42.50 → ref 42.2875 → cage = max(43.13, 42.39)
+        # Plan 42.86 < cage 43.13 → no reprice
         monkeypatch.setattr(execute_orders, "_fetch_current_price",
                             lambda c: {"600363": 42.50}.get(c))
         monkeypatch.setattr(execute_orders, "preflight_account_reconcile",
@@ -500,16 +501,16 @@ class TestRunOrchestration:
         """Round 265 Bug 1b (advisor 263): symmetric SELL cage fix.
 
         Plan limit = prev_close × 0.99. When stock high-opens, cage floor
-        = min(live × 0.98, live - 0.10) may be ABOVE plan → broker rejects.
-        Clip plan limit UP to cage_min.
+        = min(ref × 0.98, ref - 0.10), ref = live × (1 + CAGE_SAFETY_MARGIN),
+        may be ABOVE plan → broker rejects. Clip plan limit UP to cage_min.
 
         Real example (6/12 002402): plan ¥23.62 < cage ¥23.72 (live ¥24.20).
         """
         from scripts import execute_orders
 
         # Plan SELL ¥23.62 (prev_close 23.86 × 0.99), live ¥24.20
-        # cage_min = min(24.20*0.98, 24.20-0.10) = min(23.72, 24.10) = 23.72
-        # 23.62 < 23.72 → raise to 23.72
+        # ref 24.321 → cage_min = min(23.835, 24.221) = 23.835
+        # 23.62 < 23.835 → raise, ceiled to 23.84
         monkeypatch.setattr(execute_orders, "_fetch_current_price",
                             lambda c: {"002402": 24.20}.get(c))
         monkeypatch.setattr(execute_orders, "preflight_account_reconcile",
@@ -538,8 +539,8 @@ class TestRunOrchestration:
                                        fill_wait_seconds=0,
                                        cash_settle_wait_seconds=0)
         assert results[0]["status"] == "sent"
-        assert abs(results[0]["limit_price"] - 23.72) < 0.01, \
-            f"expected cage ¥23.72, got ¥{results[0]['limit_price']}"
+        assert results[0]["limit_price"] == 23.84, \
+            f"expected cage ¥23.84, got ¥{results[0]['limit_price']}"
 
     def test_sell_limit_preserved_when_above_cage(self, monkeypatch):
         """Round 265 Bug 1b: SELL plan limit ABOVE cage_min → preserved
@@ -547,8 +548,8 @@ class TestRunOrchestration:
         """
         from scripts import execute_orders
 
-        # Plan SELL ¥23.62, live ¥23.50 → cage_min = min(23.03, 23.40) = 23.03
-        # plan 23.62 > cage 23.03 → no reprice
+        # Plan SELL ¥23.62, live ¥23.50 → ref 23.6175 → cage_min = min(23.145, 23.5175)
+        # plan 23.62 > cage 23.145 → no reprice
         monkeypatch.setattr(execute_orders, "_fetch_current_price",
                             lambda c: {"002402": 23.50}.get(c))
         monkeypatch.setattr(execute_orders, "preflight_account_reconcile",
@@ -577,6 +578,52 @@ class TestRunOrchestration:
                                        cash_settle_wait_seconds=0)
         assert results[0]["status"] == "sent"
         assert results[0]["limit_price"] == 23.62
+
+    @pytest.mark.parametrize("code,plan_limit,live,expected", [
+        ("000032", 9.53, 9.72, 9.58),     # 11/26 废单 at 9.53 (exactly live*0.98)
+        ("000988", 58.03, 59.21, 58.32),  # 11/26 废单 at 58.03
+        ("600601", 8.43, 8.60, 8.48),     # 11/24 废单 [60450] at 8.43
+    ])
+    def test_sell_cage_clip_keeps_safety_margin(self, monkeypatch, code,
+                                                plan_limit, live, expected):
+        """2026-11-24/26: clipping to exactly live*0.98 was rejected at 9:30
+        once the best bid sat a tick above the 9:25 auction price. The
+        re-priced sell must sit inside the cage with room to spare, and still
+        below live so it stays marketable."""
+        from scripts import execute_orders
+
+        monkeypatch.setattr(execute_orders, "_fetch_current_price",
+                            lambda c: {code: live}.get(c))
+        monkeypatch.setattr(execute_orders, "preflight_account_reconcile",
+                            lambda *a, **kw: (True, "ok"))
+        seed_pos = Position(code=code, name="test",
+                             shares_total=100, shares_available=100,
+                             avg_cost=live, market_price=live,
+                             market_value=live * 100)
+        broker = DryRunBroker(cash=10000, positions=[seed_pos], autofill=True)
+        plan = {
+            "generated_at": "x",
+            "account_snapshot": {"total_assets": 10000 + live * 100,
+                                  "cash_available": 10000,
+                                  "market_value": live * 100},
+            "holdings_at_plan_time": [],
+            "orders": [
+                {"code": code, "name": "test", "action": "sell",
+                 "shares": 100, "limit_price": plan_limit,
+                 "cost": -plan_limit * 100, "reason": "test"},
+            ],
+            "alerts": [],
+        }
+
+        results = execute_orders.run(broker, plan, mode="dryrun",
+                                       fill_wait_seconds=0,
+                                       cash_settle_wait_seconds=0)
+        assert results[0]["status"] == "sent"
+        limit = results[0]["limit_price"]
+        assert limit == expected
+        # one tick above the auction price must not push it out of the cage
+        assert limit >= (live + 0.01) * 0.98
+        assert limit < live
 
     def test_sells_run_before_buys_with_phase_separation(self, monkeypatch):
         """Round 260 Bug 2: sells/buys split into two phases."""
