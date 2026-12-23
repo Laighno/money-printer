@@ -1221,10 +1221,18 @@ def generate_order_list(
     # account pays 万1 with a ¥5 minimum per fill; 6/1-10/30 averaged ¥3.8k per
     # fill, so ¥5 was ~13bp per side and the single largest trading cost. The
     # "跌出 Top 30，减半仓" rule alone emitted 445 orders at a ¥1.85k median.
-    # Full exits (清仓) and all buys are NOT gated — skipping small buys would
-    # leave the book under-invested (see the 2026-10-16 position-bleed fix).
-    min_trim_value = float(account.get("min_trim_value", 5000.0))
+    # 2026-12-23: the 11/02 gate only covered 减仓. On 12/22-23 there were still
+    # 21 small fills (17 below ¥5k, ¥105 commission vs ¥8.2 at pure 万1).
+    # The same floor now applies to 买入/加仓 too. Full exits (清仓, including
+    # the ST risk exit) stay ungated: those are mandatory exits, not optional
+    # rebalancing, so holding a bad name to save ¥5 would be the wrong trade.
+    # `min_trim_value` is kept as a legacy alias; new config uses the clear
+    # `min_order_value` name.
+    min_order_value = float(account.get(
+        "min_order_value", account.get("min_trim_value", 5000.0)
+    ))
     n_small_trims_skipped = 0
+    n_small_buys_skipped = 0
 
     # HS300 recs are now INCLUDED in orders (2026-07-17 fix). The old exclusion
     # ("model trained on ZZ500 only → HS300 is OOD extrapolation") was FALSE:
@@ -1355,6 +1363,9 @@ def generate_order_list(
                 else:
                     continue
             money = shares * limit
+            if money < min_order_value:
+                n_small_buys_skipped += 1
+                continue
             action = "加仓" if held_shares.get(c, 0) > 0 else "买入"
             rebalance_orders.append({
                 "code": c,
@@ -1377,7 +1388,7 @@ def generate_order_list(
             if shares < 100:
                 continue
             proceeds = shares * limit
-            if shares < cur_held and proceeds < min_trim_value:
+            if shares < cur_held and proceeds < min_order_value:
                 n_small_trims_skipped += 1
                 continue
             reason_suffix = (
@@ -1427,7 +1438,7 @@ def generate_order_list(
 
         limit = round(close * 0.99, 2)
         proceeds = shares * limit
-        if action == "减仓" and proceeds < min_trim_value:
+        if action == "减仓" and proceeds < min_order_value:
             # Hold the full position; it is cleared once rank > 100.
             n_small_trims_skipped += 1
             continue
@@ -1443,8 +1454,8 @@ def generate_order_list(
         })
 
     if n_small_trims_skipped:
-        logger.info("Order list: skipped {} partial sells below ¥{:,.0f} (min_trim_value)",
-                    n_small_trims_skipped, min_trim_value)
+        logger.info("Order list: skipped {} partial sells below ¥{:,.0f} (min_order_value)",
+                    n_small_trims_skipped, min_order_value)
 
     # ──────────────────────────────────────────────────────────────
     # Budget reconciliation: ensure buys ≤ cash_after_sells.
@@ -1573,6 +1584,20 @@ def generate_order_list(
                 f"⚠️ 当前持仓 {total_pos_after/total_assets*100:.1f}% 已超目标 "
                 f"{target_pos_pct*100:.0f}%（无加仓可缩，依赖既有 sell 单减压）。"
             )
+
+    # Budget/cap lot-scaling can shrink an originally-large buy below the
+    # minimum (often the last remainder of the spend-down budget). Drop those
+    # too, otherwise they still pay the ¥5 minimum commission.
+    kept_orders = []
+    for o in rebalance_orders:
+        if o["cost"] > 0 and o["cost"] < min_order_value:
+            n_small_buys_skipped += 1
+        else:
+            kept_orders.append(o)
+    rebalance_orders = kept_orders
+    if n_small_buys_skipped:
+        logger.info("Order list: skipped {} buys below ¥{:,.0f} (min_order_value)",
+                    n_small_buys_skipped, min_order_value)
 
     # Strip the internal _priority field before returning
     for o in rebalance_orders:
